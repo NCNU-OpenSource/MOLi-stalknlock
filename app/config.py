@@ -32,6 +32,12 @@ COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
 
 # API
 API_KEY = os.getenv("API_KEY")
+CAMERA_READONLY_TOKEN = os.getenv("CAMERA_READONLY_TOKEN", "").strip()
+
+
+def get_camera_readonly_token() -> str:
+    """Return the configured read-only camera integration token (empty = disabled)."""
+    return os.getenv("CAMERA_READONLY_TOKEN", CAMERA_READONLY_TOKEN).strip()
 
 # ==================== JWT 身份驗證 ====================
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY")
