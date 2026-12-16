@@ -1,13 +1,18 @@
-from fastapi import APIRouter, Request, Depends, HTTPException, Form
-from fastapi.responses import JSONResponse
-from sqlalchemy.orm import Session
+from datetime import timedelta
+import hmac
 import logging
 
-from app.database import get_db, Card, AccessLog
+from fastapi import APIRouter, Depends, Form, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+from sqlalchemy.orm import Session
+
+from app.config import DEV_MODE, get_camera_readonly_token
+from app.database import AccessLog, Card, DoorControlSettings, DoorEvent, get_db
 from app.routers.dependencies import get_current_admin
-from app.services.telegram import send_telegram
+from app.services.door_mode import SCHEDULE_PHASE_HELD_OPEN, evaluate_schedule
 from app.services.rfid_reader import rfid_reader
-from app.config import DEV_MODE
+from app.services.telegram import send_telegram
+from app.timezone import serialize_datetime, utcnow
 from app.versioning import get_build_info
 
 log = logging.getLogger(__name__)
@@ -18,6 +23,75 @@ router = APIRouter(prefix="/api", tags=["api"])
 async def api_version():
     """Return the runtime application version and build metadata."""
     return get_build_info()
+
+
+def _verify_camera_readonly_token(authorization: str | None = Header(default=None)) -> None:
+    """驗證攝影機整合專用的唯讀 Bearer Token；未設定環境變數時預設關閉。"""
+    expected = get_camera_readonly_token()
+    if not expected:
+        raise HTTPException(status_code=503, detail="唯讀開門查詢介面未啟用")
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="缺少唯讀存取憑證")
+    provided = authorization[len("Bearer "):].strip()
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="無效的唯讀存取憑證")
+
+
+@router.get("/door/recent-unlocks")
+async def api_recent_unlocks(
+    seconds: int = Query(default=120, ge=1, le=600, description="查詢最近幾秒內的開門紀錄（1~600 秒）"),
+    _: None = Depends(_verify_camera_readonly_token),
+    db: Session = Depends(get_db),
+):
+    """純唯讀端點：回傳門目前是否常開，以及最近 N 秒內合法刷卡／遠端開門的時間戳（不含個資）。
+
+    供外部攝影機未刷卡偵測使用：
+    - 僅需獨立 CAMERA_READONLY_TOKEN，不需要管理員帳密
+    - 不回傳使用者姓名、學號、卡片 UID 或管理員名稱
+    - 不寫入資料庫、不觸發硬體 GPIO
+    """
+    cutoff = utcnow() - timedelta(seconds=seconds)
+
+    settings = db.query(DoorControlSettings).filter(DoorControlSettings.id == 1).first()
+    door_unlocked = bool(
+        settings is not None and evaluate_schedule(settings).phase == SCHEDULE_PHASE_HELD_OPEN
+    )
+
+    events: list[tuple[object, str]] = []
+
+    rfid_rows = (
+        db.query(AccessLog.timestamp)
+        .filter(AccessLog.action == "entry", AccessLog.timestamp >= cutoff)
+        .order_by(AccessLog.timestamp.asc())
+        .all()
+    )
+    for (ts,) in rfid_rows:
+        if ts is not None:
+            events.append((ts, "rfid"))
+
+    remote_rows = (
+        db.query(DoorEvent.created_at)
+        .filter(
+            DoorEvent.action == "remote_unlock",
+            DoorEvent.result == "accepted",
+            DoorEvent.created_at >= cutoff,
+        )
+        .order_by(DoorEvent.created_at.asc())
+        .all()
+    )
+    for (ts,) in remote_rows:
+        if ts is not None:
+            events.append((ts, "remote_unlock"))
+
+    events.sort(key=lambda item: item[0])
+    return {
+        "door_unlocked": door_unlocked,
+        "window_seconds": seconds,
+        "unlocks": [
+            {"source": source, "at": serialize_datetime(ts)}
+            for ts, source in events
+        ],
+    }
 
 @router.post("/scan")
 async def api_scan(
